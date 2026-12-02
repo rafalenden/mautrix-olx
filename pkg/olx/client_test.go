@@ -357,6 +357,10 @@ func TestThreadKnowsWhatTheyveRead(t *testing.T) {
 	if got := threads[0].LatestOwn; got != "m3" {
 		t.Errorf("latest own = %q, want m3", got)
 	}
+	// When each of yours was read, and nothing for the one that wasn't.
+	if got := threads[0].ReadTimes; len(got) != 1 || got["m1"] != "2026-01-01T12:00:00.5Z" {
+		t.Errorf("read times = %v, want only m1's", got)
+	}
 }
 
 // The chat lists an offer the same way whatever became of it. The negotiation

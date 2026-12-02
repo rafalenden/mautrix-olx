@@ -29,6 +29,7 @@ The bridge has no replies, reactions, edits or typing indicators, and chats begi
 - **New messages take up to 15 seconds.** The bridge polls the conversation list, and fetches a conversation only when it changed. The website has a live WebSocket that the bridge doesn't use yet.
 - **A message sent while signed out is marked not sent**, and the bridge bot says why.
 - **Signing out only forgets the session here.** It doesn't sign you out of OLX elsewhere.
+- **When a message of yours was read is kept in the bridge's database**, as `read_at` in the message's metadata, in milliseconds since 1970. The other person's read receipt says how far they've read, but a homeserver dates a receipt by when the bridge sent it, which for a chat brought in with its history is long after.
 
 ## Building
 

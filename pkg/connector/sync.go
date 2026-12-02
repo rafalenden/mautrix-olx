@@ -82,6 +82,7 @@ func (c *Client) poll(ctx context.Context) error {
 	updates := map[string]ThreadProgress{}
 	defer func() { c.setProgress(ctx, updates) }()
 	c.fixOfferLinksOnce(ctx, threads)
+	c.keepReadTimesOnce(ctx, threads)
 	c.rewriteOffersIfLanguageChanged(ctx, threads)
 	for _, thread := range threads {
 		key := thread.Key()
@@ -317,7 +318,7 @@ func (c *Client) queueReadOnOLX(thread olx.Thread, last networkid.MessageID) {
 // queueReadByThem passes on the other person reading your messages, as their
 // read receipt.
 func (c *Client) queueReadByThem(thread olx.Thread) {
-	readAt := olx.ParseTime(thread.ReadByThemAt, time.UTC)
+	readAt := readTime(thread.ReadByThemAt)
 	if readAt.IsZero() {
 		readAt = time.Now()
 	}
@@ -327,10 +328,91 @@ func (c *Client) queueReadByThem(thread olx.Thread) {
 			PortalKey: c.portalKey(thread.Key()),
 			Sender:    c.sender(olx.MessageReceived, thread),
 			Timestamp: readAt,
+			// In the chat's own queue, so the messages queued before this are
+			// bridged by now and can be given their times.
+			PreHandleFunc: func(ctx context.Context, _ *bridgev2.Portal) {
+				if err := c.keepReadTimes(ctx, thread.ReadTimes); err != nil {
+					zerolog.Ctx(ctx).Err(err).Msg("Failed to keep when OLX messages were read")
+				}
+			},
 		},
 		LastTarget: networkid.MessageID(thread.ReadByThem),
 		ReadUpTo:   readAt,
 	})
+}
+
+// readTime reads when OLX says a message was read.
+func readTime(value string) time.Time {
+	return olx.ParseTime(value, time.UTC)
+}
+
+// readMetadata is what's kept with a message of yours as it's bridged: when
+// the other person read it, if they already have. Nil for any other message,
+// so an edit of one leaves what was kept as it is.
+func readMetadata(message olx.Message) *MessageMetadata {
+	if message.Type != olx.MessageSent || message.IsSystem {
+		return nil
+	}
+	readAt := readTime(message.ReadAt)
+	if readAt.IsZero() {
+		return nil
+	}
+	return &MessageMetadata{ReadAt: readAt.UnixMilli()}
+}
+
+// keepReadTimes keeps when each of your messages was read with the message
+// itself, in the bridge's database. A read receipt can't carry it: the
+// homeserver dates one by when it was sent. A message that isn't bridged yet
+// gets its time as it's bridged.
+func (c *Client) keepReadTimes(ctx context.Context, times map[string]string) error {
+	for key, value := range times {
+		readAt := readTime(value)
+		if readAt.IsZero() {
+			continue
+		}
+		parts, err := c.main.Bridge.DB.Message.GetAllPartsByID(ctx, c.login.ID, networkid.MessageID(key))
+		if err != nil {
+			return err
+		}
+		for _, part := range parts {
+			meta, ok := part.Metadata.(*MessageMetadata)
+			if ok && meta.ReadAt == readAt.UnixMilli() {
+				continue
+			}
+			part.Metadata = &MessageMetadata{ReadAt: readAt.UnixMilli()}
+			if err := c.main.Bridge.DB.Message.Update(ctx, part); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// keepReadTimesOnce gives the messages bridged before read times were kept
+// theirs, once. From then on each gets its own as it's bridged or read.
+func (c *Client) keepReadTimesOnce(ctx context.Context, threads []olx.Thread) {
+	c.metaLock.Lock()
+	kept := c.meta.ReadTimesKept
+	c.metaLock.Unlock()
+	if kept {
+		return
+	}
+	for _, thread := range threads {
+		if _, bridged := c.progress(thread.Key()); !bridged {
+			continue
+		}
+		if err := c.keepReadTimes(ctx, thread.ReadTimes); err != nil {
+			// Tried again at the next poll.
+			zerolog.Ctx(ctx).Err(err).Str("thread", thread.Key()).Msg("Failed to keep when OLX messages were read")
+			return
+		}
+	}
+	c.metaLock.Lock()
+	defer c.metaLock.Unlock()
+	c.meta.ReadTimesKept = true
+	if err := c.login.Save(ctx); err != nil {
+		zerolog.Ctx(ctx).Err(err).Msg("Failed to save that OLX read times are kept")
+	}
 }
 
 // queueDelivered marks a message of yours as delivered. OLX has no devices to
@@ -456,6 +538,11 @@ func (c *Client) convertMessage(ctx context.Context, portal *bridgev2.Portal, in
 			Type:    event.EventMessage,
 			Content: &event.MessageEventContent{MsgType: event.MsgNotice, Body: c.texts.NoContent},
 		})
+	}
+	for _, part := range converted.Parts {
+		if meta := readMetadata(message); meta != nil {
+			part.DBMetadata = meta
+		}
 	}
 	return converted
 }

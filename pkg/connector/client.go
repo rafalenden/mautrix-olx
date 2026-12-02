@@ -44,6 +44,18 @@ type UserLoginMetadata struct {
 	// TextLanguage is the language the bridge's own words on offers were last
 	// written in, so they're written again when it changes.
 	TextLanguage string `json:"text_language,omitempty"`
+	// ReadTimesKept records that the messages bridged before each one's read
+	// time was kept have been given theirs.
+	ReadTimesKept bool `json:"read_times_kept,omitempty"`
+}
+
+// MessageMetadata is what the bridge keeps for a message beside what's in Matrix.
+type MessageMetadata struct {
+	// ReadAt is when the other person read a message of yours, as OLX gives it,
+	// in milliseconds since 1970. A Matrix read receipt says only how far they've
+	// read, and a homeserver dates it by when the bridge sent it, which for a
+	// chat brought in with its history is long after.
+	ReadAt int64 `json:"read_at,omitempty"`
 }
 
 type ThreadProgress struct {

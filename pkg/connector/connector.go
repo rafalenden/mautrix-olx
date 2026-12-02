@@ -69,6 +69,7 @@ func (c *OLXConnector) GetBridgeInfoVersion() (info, capabilities int) {
 func (c *OLXConnector) GetDBMetaTypes() database.MetaTypes {
 	return database.MetaTypes{
 		UserLogin: func() any { return &UserLoginMetadata{} },
+		Message:   func() any { return &MessageMetadata{} },
 	}
 }
 

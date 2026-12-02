@@ -43,7 +43,10 @@ type Thread struct {
 	// not when one reached the other side.
 	ReadByThem   string
 	ReadByThemAt string
-	Listing      Listing
+	// ReadTimes is when they read each of your messages that they've read, by
+	// the message's key.
+	ReadTimes map[string]string
+	Listing   Listing
 }
 
 // Listing is the advert a thread is about.

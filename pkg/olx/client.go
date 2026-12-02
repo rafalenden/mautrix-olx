@@ -372,6 +372,14 @@ func (c *Client) toThread(conversation chatConversation) Thread {
 			break
 		}
 	}
+	for _, message := range messages {
+		if message.Type == MessageSent && !message.IsSystem && message.ReadAt != "" {
+			if thread.ReadTimes == nil {
+				thread.ReadTimes = map[string]string{}
+			}
+			thread.ReadTimes[message.Key()] = message.ReadAt
+		}
+	}
 	return thread
 }
 
