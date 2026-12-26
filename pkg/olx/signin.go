@@ -14,13 +14,42 @@ import (
 	"time"
 )
 
+// SignInService is one of the two services OLX's sites have signed people in
+// with. Each renews only the sessions it gave out itself.
+type SignInService struct {
+	URL                      *url.URL
+	authorizePath, tokenPath string
+}
+
+func (s SignInService) tokenURL() string {
+	return s.URL.JoinPath(s.tokenPath).String()
+}
+
+// SignInServiceOf is the service that gave out an access token, which names it as
+// its issuer. The old one's tokens name Amazon's Cognito, which it runs on.
+func (c *Client) SignInServiceOf(accessToken string) SignInService {
+	if claims, err := ParseSession(accessToken); err == nil {
+		if issuer, err := url.Parse(claims.Issuer); err == nil && issuer.Host == c.SignIn.URL.Host {
+			return c.SignIn
+		}
+	}
+	return c.OldSignIn
+}
+
+// endsSession says whether a sign-in service's answer means a token or a code is
+// no good, so asking again won't help. The new service says so with a 403, which
+// by itself can also come from whatever guards OLX's site.
+func (e *Error) endsSession() bool {
+	return e.Status == http.StatusBadRequest || e.Status == http.StatusUnauthorized || e.Code == "invalid_grant"
+}
+
 // signInAgain gets a new session from the sign-in site's own cookie, without
 // asking anything, as OLX's website does when its refresh token has stopped
 // working: an authorization request with prompt=none and PKCE, whose redirect
 // carries a code that's exchanged for tokens. It never follows the redirect, so
 // the code doesn't reach the website. ErrSignedOut means the sign-in itself has
 // ended; any other error may pass.
-func (c *Client) signInAgain(ctx context.Context, cookie string) (Tokens, error) {
+func (c *Client) signInAgain(ctx context.Context, service SignInService, cookie string) (Tokens, error) {
 	verifier := randomString(32)
 	challenge := sha256.Sum256([]byte(verifier))
 	state := randomString(16)
@@ -35,7 +64,7 @@ func (c *Client) signInAgain(ctx context.Context, cookie string) (Tokens, error)
 		"code_challenge_method": {"S256"},
 		"prompt":                {"none"},
 	}
-	authorize := c.AuthURL.JoinPath("oauth2/authorize")
+	authorize := service.URL.JoinPath(service.authorizePath)
 	authorize.RawQuery = query.Encode()
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, authorize.String(), nil)
 	if err != nil {
@@ -62,7 +91,7 @@ func (c *Client) signInAgain(ctx context.Context, cookie string) (Tokens, error)
 		"code_verifier": {verifier},
 		"redirect_uri":  {redirect},
 	}
-	exchange, err := http.NewRequestWithContext(ctx, http.MethodPost, c.AuthURL.JoinPath("oauth2/token").String(), strings.NewReader(form.Encode()))
+	exchange, err := http.NewRequestWithContext(ctx, http.MethodPost, service.tokenURL(), strings.NewReader(form.Encode()))
 	if err != nil {
 		return Tokens{}, err
 	}
@@ -72,10 +101,12 @@ func (c *Client) signInAgain(ctx context.Context, cookie string) (Tokens, error)
 		return Tokens{}, redactError(err)
 	}
 	defer reply.Body.Close()
-	if reply.StatusCode == http.StatusBadRequest || reply.StatusCode == http.StatusUnauthorized {
-		return Tokens{}, fmt.Errorf("%w: %w", ErrSignedOut, readError(reply))
-	} else if reply.StatusCode >= 300 {
-		return Tokens{}, readError(reply)
+	if reply.StatusCode >= 300 {
+		refusal := readError(reply)
+		if refusal.endsSession() {
+			return Tokens{}, fmt.Errorf("%w: %w", ErrSignedOut, refusal)
+		}
+		return Tokens{}, refusal
 	}
 	var parsed tokenResponse
 	if err = json.NewDecoder(reply.Body).Decode(&parsed); err != nil || parsed.AccessToken == "" || parsed.RefreshToken == "" {

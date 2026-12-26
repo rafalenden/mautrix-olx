@@ -15,7 +15,11 @@ import (
 )
 
 func fakeJWT(subject string, expires time.Time) string {
-	payload, _ := json.Marshal(map[string]any{"sub": subject, "email": "a@example.test", "exp": expires.Unix()})
+	return fakeJWTFrom("https://cognito-idp.example/pool", subject, expires)
+}
+
+func fakeJWTFrom(issuer, subject string, expires time.Time) string {
+	payload, _ := json.Marshal(map[string]any{"iss": issuer, "sub": subject, "email": "a@example.test", "exp": expires.Unix()})
 	return "h." + base64.RawURLEncoding.EncodeToString(payload) + ".s"
 }
 
@@ -39,8 +43,26 @@ const sampleConversation = `{"id":"c1","ad":{"id":5,"title":"Rower"},"context":{
 func TestSiteHosts(t *testing.T) {
 	site, _ := SiteURL("www.olx.ro")
 	client := NewClient(site, "c", "u", Tokens{})
-	if client.ChatURL.String() != "https://api.chat.olx.ro" || client.AuthURL.String() != "https://login.olx.ro" || client.SiteCode != "olxro" {
-		t.Errorf("got %s, %s, %s", client.ChatURL, client.AuthURL, client.SiteCode)
+	if client.ChatURL.String() != "https://api.chat.olx.ro" || client.SignIn.tokenURL() != "https://auth.olx.ro/oauth/token" ||
+		client.OldSignIn.tokenURL() != "https://login.olx.ro/oauth2/token" || client.SiteCode != "olxro" {
+		t.Errorf("got %s, %s, %s, %s", client.ChatURL, client.SignIn.tokenURL(), client.OldSignIn.tokenURL(), client.SiteCode)
+	}
+}
+
+func TestSessionBelongsToTheServiceThatIssuedIt(t *testing.T) {
+	site, _ := SiteURL("www.olx.ro")
+	client := NewClient(site, "c", "u", Tokens{})
+	for issuer, want := range map[string]SignInService{
+		"https://auth.olx.ro/": client.SignIn,
+		"https://cognito-idp.eu-central-1.amazonaws.com/eu-central-1_x": client.OldSignIn,
+		// Another country's, or anyone else's, isn't this site's new service.
+		"https://auth.olx.pl/":              client.OldSignIn,
+		"https://auth.olx.ro.example.test/": client.OldSignIn,
+		"":                                  client.OldSignIn,
+	} {
+		if got := client.SignInServiceOf(fakeJWTFrom(issuer, "u", time.Now())); got != want {
+			t.Errorf("%q: got %s", issuer, got.URL)
+		}
 	}
 }
 

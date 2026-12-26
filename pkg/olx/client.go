@@ -80,8 +80,10 @@ type tokenResponse struct {
 // SessionClaims is what the bridge reads from a website access token. They only
 // label the account: OLX is what checks the token.
 type SessionClaims struct {
-	UserUUID  string
-	Email     string
+	UserUUID string
+	Email    string
+	// Issuer is the sign-in service that gave the token out.
+	Issuer    string
 	ExpiresAt time.Time
 }
 
@@ -98,12 +100,15 @@ func ParseSession(accessToken string) (SessionClaims, error) {
 	var claims struct {
 		Subject string `json:"sub"`
 		Email   string `json:"email"`
+		Issuer  string `json:"iss"`
 		Expiry  int64  `json:"exp"`
 	}
 	if err = json.Unmarshal(data, &claims); err != nil || claims.Subject == "" {
 		return SessionClaims{}, errors.New("the OLX session token isn't in the expected format")
 	}
-	return SessionClaims{UserUUID: claims.Subject, Email: claims.Email, ExpiresAt: time.Unix(claims.Expiry, 0)}, nil
+	return SessionClaims{
+		UserUUID: claims.Subject, Email: claims.Email, Issuer: claims.Issuer, ExpiresAt: time.Unix(claims.Expiry, 0),
+	}, nil
 }
 
 // Client talks to the API behind OLX's website, using the session from the user's
@@ -116,11 +121,14 @@ type Client struct {
 	UploadsURL string
 	// NegotiationsURL is the service that knows what became of each offer.
 	NegotiationsURL *url.URL
-	AuthURL         *url.URL
-	SiteCode        string
-	ClientID        string
-	UserUUID        string
-	HTTP            *http.Client
+	// SignIn is the sign-in service OLX's sites use now, and OldSignIn the one
+	// before it, which Kazakhstan's hadn't left when the others had.
+	SignIn    SignInService
+	OldSignIn SignInService
+	SiteCode  string
+	ClientID  string
+	UserUUID  string
+	HTTP      *http.Client
 	// OnTokens is called whenever a refresh replaces the tokens, so they can be saved.
 	OnTokens func(Tokens)
 
@@ -132,24 +140,28 @@ type Client struct {
 }
 
 // NewClient makes a client for a site such as www.olx.pl, whose chat is at
-// api.chat.olx.pl and sign-in at login.olx.pl. Any other address is used for both.
+// api.chat.olx.pl and sign-in at auth.olx.pl, or login.olx.pl before that. Any
+// other address is used for all of them.
 func NewClient(site *url.URL, clientID, userUUID string, tokens Tokens) *Client {
-	chat, auth, negotiations, code := site, site, site, "olxpl"
+	chat, signIn, oldSignIn, negotiations, code := site, site, site, site, "olxpl"
 	// Any other address, as in tests, takes uploads itself.
 	uploads := site.JoinPath("v1/temp-files").String()
 	if domain, ok := strings.CutPrefix(site.Host, "www.olx."); ok {
 		uploads = uploadsURL
 		chat = &url.URL{Scheme: "https", Host: "api.chat.olx." + domain}
-		auth = &url.URL{Scheme: "https", Host: "login.olx." + domain}
+		signIn = &url.URL{Scheme: "https", Host: "auth.olx." + domain}
+		oldSignIn = &url.URL{Scheme: "https", Host: "login.olx." + domain}
 		negotiations = &url.URL{Scheme: "https", Host: domain + ".ps.prd.eu.olx.org"}
 		code = "olx" + domain
 	}
 	return &Client{
-		SiteURL: site, ChatURL: chat, AuthURL: auth, SiteCode: code, ClientID: clientID, UserUUID: userUUID,
+		SiteURL: site, ChatURL: chat, SiteCode: code, ClientID: clientID, UserUUID: userUUID,
 		UploadsURL: uploads, NegotiationsURL: negotiations,
-		HTTP:   &http.Client{Timeout: 60 * time.Second},
-		tokens: tokens,
-		users:  map[int64]*User{},
+		SignIn:    SignInService{URL: signIn, authorizePath: "authorize", tokenPath: "oauth/token"},
+		OldSignIn: SignInService{URL: oldSignIn, authorizePath: "oauth2/authorize", tokenPath: "oauth2/token"},
+		HTTP:      &http.Client{Timeout: 60 * time.Second},
+		tokens:    tokens,
+		users:     map[int64]*User{},
 	}
 }
 
@@ -160,7 +172,7 @@ func (c *Client) Tokens() Tokens {
 }
 
 // accessToken returns a token that should work, refreshing first if it's about to
-// expire, which website tokens do every 15 minutes. `rejected` is one the server
+// expire, which website tokens do every 15 to 20 minutes. `rejected` is one the server
 // has just refused.
 func (c *Client) accessToken(ctx context.Context, rejected string) (string, error) {
 	c.lock.Lock()
@@ -172,12 +184,13 @@ func (c *Client) accessToken(ctx context.Context, rejected string) (string, erro
 	if current.RefreshToken == "" {
 		return "", ErrSignedOut
 	}
+	service := c.SignInServiceOf(current.AccessToken)
 	form := url.Values{
 		"grant_type":    {"refresh_token"},
 		"client_id":     {c.ClientID},
 		"refresh_token": {current.RefreshToken},
 	}
-	request, err := http.NewRequestWithContext(ctx, http.MethodPost, c.AuthURL.JoinPath("oauth2/token").String(), strings.NewReader(form.Encode()))
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, service.tokenURL(), strings.NewReader(form.Encode()))
 	if err != nil {
 		return "", err
 	}
@@ -187,24 +200,25 @@ func (c *Client) accessToken(ctx context.Context, rejected string) (string, erro
 		return "", redactError(err)
 	}
 	defer response.Body.Close()
-	if response.StatusCode == http.StatusBadRequest || response.StatusCode == http.StatusUnauthorized {
-		rejected := fmt.Errorf("%w: %w", ErrSignedOut, readError(response))
+	if response.StatusCode >= 300 {
+		refusal := readError(response)
+		if !refusal.endsSession() {
+			return "", refusal
+		}
 		if current.SignInCookie == "" {
-			return "", rejected
+			return "", fmt.Errorf("%w: %w", ErrSignedOut, refusal)
 		}
 		// The refresh token lapses when unused for a while. The sign-in site's
 		// cookie outlasts it, as it does for the website.
-		fresh, err := c.signInAgain(ctx, current.SignInCookie)
+		fresh, err := c.signInAgain(ctx, service, current.SignInCookie)
 		if err != nil {
-			return "", err
+			return "", fmt.Errorf("%w (its refresh token was refused first: %v)", err, refusal)
 		}
 		c.tokens = fresh
 		if c.OnTokens != nil {
 			c.OnTokens(fresh)
 		}
 		return fresh.AccessToken, nil
-	} else if response.StatusCode >= 300 {
-		return "", readError(response)
 	}
 	var parsed tokenResponse
 	if err = json.NewDecoder(response.Body).Decode(&parsed); err != nil || parsed.AccessToken == "" {

@@ -1,7 +1,10 @@
 package connector
 
 import (
+	"context"
+	"encoding/base64"
 	"errors"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -84,6 +87,39 @@ func TestSessionScriptReadsAllThreeFields(t *testing.T) {
 		if !strings.Contains(extractSessionScript, want) {
 			t.Errorf("script is missing %s", want)
 		}
+	}
+}
+
+func TestSignInCookieIsOfTheServiceThatGaveTheSession(t *testing.T) {
+	site, _ := olx.SiteURL("www.olx.pl")
+	client := olx.NewClient(site, "", "", olx.Tokens{})
+	cookies := map[string]string{fieldSignIn: "new=1", fieldOldSignIn: "old=1"}
+	session := func(issuer string) string {
+		claims := base64.RawURLEncoding.EncodeToString([]byte(`{"sub":"me","iss":"` + issuer + `"}`))
+		return "h." + claims + ".s"
+	}
+	if got := signInCookie(client, session("https://auth.olx.pl/"), cookies); got != "new=1" {
+		t.Errorf("new service: got %q", got)
+	}
+	if got := signInCookie(client, session("https://cognito-idp.example/pool"), cookies); got != "old=1" {
+		t.Errorf("old service: got %q", got)
+	}
+
+	step, err := (&websiteLogin{site: "www.olx.pl"}).Start(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	hosts := map[string]string{fieldSignIn: "https://auth.olx.pl/", fieldOldSignIn: "https://login.olx.pl/"}
+	for _, field := range step.CookiesParams.Fields {
+		if want, ok := hosts[field.ID]; ok {
+			if field.Required || !regexp.MustCompile(field.Sources[0].RequestURLRegex).MatchString(want) {
+				t.Errorf("unexpected field %+v", field)
+			}
+			delete(hosts, field.ID)
+		}
+	}
+	if len(hosts) != 0 {
+		t.Errorf("not asked for: %v", hosts)
 	}
 }
 

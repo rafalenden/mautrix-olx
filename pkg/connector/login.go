@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net/url"
 	"regexp"
 
 	"maunium.net/go/mautrix/bridgev2"
@@ -22,6 +21,7 @@ const (
 	fieldRefresh   = "com.enden.servuso.olx.login.refresh_token"
 	fieldClientID  = "com.enden.servuso.olx.login.client_id"
 	fieldSignIn    = "com.enden.servuso.olx.login.sign_in_cookie"
+	fieldOldSignIn = "com.enden.servuso.olx.login.old_sign_in_cookie"
 	// The site of accounts signed in before each kept its own.
 	defaultSite = "www.olx.pl"
 )
@@ -85,6 +85,7 @@ func (l *websiteLogin) Start(ctx context.Context) (*bridgev2.LoginStep, error) {
 			Sources:  []bridgev2.LoginCookieFieldSource{{Type: bridgev2.LoginCookieTypeSpecial, Name: id}},
 		}
 	}
+	client := olx.NewClient(site, "", "", olx.Tokens{})
 	return &bridgev2.LoginStep{
 		Type:         bridgev2.LoginStepTypeCookies,
 		StepID:       stepIDWebsite,
@@ -96,26 +97,36 @@ func (l *websiteLogin) Start(ctx context.Context) (*bridgev2.LoginStep, error) {
 			// so a client that can't run the script can't sign in.
 			JSRequired: true,
 			Fields: []bridgev2.LoginCookieField{
-				field(fieldAccess), field(fieldRefresh), field(fieldClientID), signInCookieField(site),
+				field(fieldAccess), field(fieldRefresh), field(fieldClientID),
+				signInCookieField(fieldSignIn, client.SignIn), signInCookieField(fieldOldSignIn, client.OldSignIn),
 			},
 		},
 	}, nil
 }
 
-// signInCookieField asks for the cookies of the sign-in site, which is where you
+// signInCookieField asks for the cookies of a sign-in service, which is where you
 // sign in, so a session that lapses can be renewed as the website renews its
 // own. A client that can't read them still signs in, but has to sign in again
-// once the refresh token lapses.
-func signInCookieField(site *url.URL) bridgev2.LoginCookieField {
-	auth := olx.NewClient(site, "", "", olx.Tokens{}).AuthURL
+// once the refresh token lapses. Which of the two services the site uses is known
+// only from the session it gives, so both are asked for.
+func signInCookieField(id string, service olx.SignInService) bridgev2.LoginCookieField {
 	return bridgev2.LoginCookieField{
-		ID: fieldSignIn,
+		ID: id,
 		Sources: []bridgev2.LoginCookieFieldSource{{
 			Type:            bridgev2.LoginCookieTypeRequestHeader,
 			Name:            "Cookie",
-			RequestURLRegex: "^" + regexp.QuoteMeta(auth.Scheme+"://"+auth.Host) + "/",
+			RequestURLRegex: "^" + regexp.QuoteMeta(service.URL.Scheme+"://"+service.URL.Host) + "/",
 		}},
 	}
+}
+
+// signInCookie is the cookies of the service that gave out the session, of those
+// the client sent.
+func signInCookie(client *olx.Client, accessToken string, cookies map[string]string) string {
+	if client.SignInServiceOf(accessToken) == client.SignIn {
+		return cookies[fieldSignIn]
+	}
+	return cookies[fieldOldSignIn]
 }
 
 // extractSessionScript reads the session OLX's site keeps in its local storage. As
@@ -148,10 +159,8 @@ func (l *websiteLogin) SubmitCookies(ctx context.Context, cookies map[string]str
 	if err != nil {
 		return nil, err
 	}
-	tokens := olx.Tokens{
-		AccessToken: access, RefreshToken: refresh, ExpiresAt: claims.ExpiresAt,
-		SignInCookie: cookies[fieldSignIn],
-	}
+	tokens := olx.Tokens{AccessToken: access, RefreshToken: refresh, ExpiresAt: claims.ExpiresAt}
+	tokens.SignInCookie = signInCookie(olx.NewClient(site, clientID, claims.UserUUID, tokens), access, cookies)
 	// Fails here rather than later if the session doesn't work outside the browser.
 	if _, err = olx.NewClient(site, clientID, claims.UserUUID, tokens).ListThreads(ctx); err != nil {
 		return nil, fmt.Errorf("OLX didn't accept the session from the bridge: %w", err)

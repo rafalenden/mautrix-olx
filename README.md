@@ -6,7 +6,7 @@ It uses only standard Matrix, so any Matrix client shows it the same way. [Servu
 
 ## Signing in
 
-Choose your country's sign-in flow and sign in on OLX's own page, as you would on the site. The bridge copies the session the site keeps for itself, including the refresh token it renews itself with every 15 minutes. It also asks for the cookies of `login.olx.<country>`. When the refresh token lapses, as it does after a while unused, such as while a Mac sleeps, the bridge uses them to sign in again silently, as the website does. A client that can't give it those cookies still signs in, but has to sign in again then.
+Choose your country's sign-in flow and sign in on OLX's own page, as you would on the site. The bridge copies the session the site keeps for itself, including the refresh token it renews itself with every 15 to 20 minutes. It also asks for the cookies of the service that signs you in: `auth.olx.<country>`, or `login.olx.<country>`, which OLX's sites used before it and Kazakhstan's hadn't left as of December 2026. Each renews only its own sessions, so the bridge goes by the one a session names as its issuer. When the refresh token lapses, as it does after a while unused, such as while a Mac sleeps, the bridge uses them to sign in again silently, as the website does. A client that can't give it those cookies still signs in, but has to sign in again then.
 
 This uses the API behind OLX's website, which OLX doesn't document. It can stop working if OLX changes its site, and using it may break OLX's terms, so it's at your own risk on your own account.
 
