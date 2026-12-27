@@ -26,14 +26,15 @@ const (
 	defaultSite = "www.olx.pl"
 )
 
-// The sign-in choices, one per site. The domain is also the flow's ID.
+// The sign-in choices, one per site, the most visited first, which is the order
+// they're shown in. The domain is also the flow's ID.
 var sites = []struct{ domain, country string }{
+	{"pl", "Poland"},
+	{"ua", "Ukraine"},
+	{"ro", "Romania"},
+	{"pt", "Portugal"},
 	{"bg", "Bulgaria"},
 	{"kz", "Kazakhstan"},
-	{"pl", "Poland"},
-	{"pt", "Portugal"},
-	{"ro", "Romania"},
-	{"ua", "Ukraine"},
 }
 
 func (c *OLXConnector) GetLoginFlows() []bridgev2.LoginFlow {
